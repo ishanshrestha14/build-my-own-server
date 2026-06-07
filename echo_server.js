@@ -124,6 +124,8 @@ function soInit(socket) {
 
 // 3. Promise-based Read
 function soRead(conn) {
+    console.assert(!conn.reader); // no concurrent calls
+    
     return new Promise((resolve, reject) => {
         // If we already know the state, resolve/reject immediately
         if (conn.err) {
