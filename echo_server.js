@@ -12,6 +12,73 @@ import * as net from "net";
 const HOST = '127.0.0.1';
 const PORT = 1234;
 
+// 1. Initialize the Listener wrapper
+function listenerInit(server) {
+    const listener = {
+        server: server,
+        err: null,
+        acceptor: null, // Holds the resolve/reject functions for soAccept
+    };
+
+    // Listen for new connections
+    server.on('connection', (socket) => {
+        // Note: Because we use pauseOnConnect: true, the socket is already paused!
+        
+        if (listener.acceptor) {
+            // We have a pending soAccept() promise waiting. 
+            // Wrap the raw socket in our TCPConn and fulfill the promise!
+            const conn = soInit(socket);
+            listener.acceptor.resolve(conn);
+            listener.acceptor = null;
+        } else {
+            // Edge case: A client connected, but our code isn't currently 
+            // waiting in soAccept(). Just close it to prevent memory leaks.
+            socket.destroy();
+        }
+    });
+
+    // Listen for server errors (e.g., port already in use)
+    server.on('error', (err) => {
+        listener.err = err;
+        if (listener.acceptor) {
+            listener.acceptor.reject(err);
+            listener.acceptor = null;
+        }
+    });
+
+    return listener;
+}
+
+// 2. Promise-based Accept
+function soAccept(listener) {
+    return new Promise((resolve, reject) => {
+        // If the server already crashed, reject immediately
+        if (listener.err) {
+            reject(listener.err);
+            return;
+        }
+        // Otherwise, save the resolve/reject functions and wait for a connection
+        listener.acceptor = { resolve, reject };
+    });
+}
+
+// 3. Promise-based Listen
+function soListen(host, port) {
+    // Create the raw Node.js server
+    const server = net.createServer({ pauseOnConnect: true });
+    
+    // Wrap it in our custom listener
+    const listener = listenerInit(server);
+    
+    // Return a Promise that resolves ONLY when the server is successfully listening
+    return new Promise((resolve, reject) => {
+        server.listen(port, host, () => {
+            resolve(listener); // Success! Hand back the listener wrapper
+        });
+        server.on('error', reject); // Fail! Reject the promise
+    });
+}
+
 // 2. Initialize the wrapper and set up event listeners
 function soInit(socket) {
     /** @type {TCPConn} */
@@ -94,13 +161,12 @@ function soWrite(conn, data) {
 }
 
 // 5. The Async Connection Handler
-async function serveClient(socket) {
-    const conn = soInit(socket);
-    
+async function serveClient(conn) {
+    // `conn` is the TCPConn wrapper produced by soInit()
     // A simple, clean, top-to-bottom loop!
     while (true) {
         const data = await soRead(conn);
-        
+
         // If data length is 0, the client sent EOF
         if (data.length === 0) {
             console.log('🔌 End connection (EOF)');
@@ -108,7 +174,7 @@ async function serveClient(socket) {
         }
 
         console.log(`📩 Received: "${data.toString().trim()}"`);
-        
+
         // Echo it back, AND WAIT for the OS to accept it (Backpressure)
         await soWrite(conn, data);
 
@@ -117,27 +183,36 @@ async function serveClient(socket) {
             break;
         }
     }
-    
+
     // Clean up
-    socket.destroy();
+    conn.socket.destroy();
 }
 
-// 6. Create Server (Note: pauseOnConnect is vital for our backpressure logic!)
-const server = net.createServer({ pauseOnConnect: true });
-
-server.on('connection', (socket) => {
-    console.log(`✨ New connection from ${socket.remoteAddress}:${socket.remotePort}`);
-    // Start the async task. We DO NOT await it here, allowing concurrent connections!
-    serveClient(socket).catch((err) => {
-        console.error('❌ Exception in serveClient:', err);
-    });
-});
-
-server.listen(PORT, HOST, () => {
+// 4. The Main Async Loop
+async function main() {
+    console.log('Starting server...');
+    
+    // Wait for the server to bind to the port
+    const listener = await soListen(HOST, PORT);
     console.log(`Server is listening on ${HOST}:${PORT}`);
-});
 
-server.on('error', (err) => {
-    console.error('Server error:', err.message);
+    // Loop forever, waiting for clients
+    while (true) {
+        // Wait for a new connection!
+        const conn = await soAccept(listener);
+        console.log(`✨ New connection from ${conn.socket.remoteAddress}:${conn.socket.remotePort}`);
+        
+        // Start handling the client. 
+        // Notice we DO NOT use 'await' here! 
+        // We want to immediately loop back to soAccept() to catch the NEXT client.
+        serveClient(conn).catch((err) => {
+            console.error('❌ Exception in serveClient:', err);
+        });
+    }
+}
+
+// Start the application
+main().catch((err) => {
+    console.error('Fatal server error:', err);
     process.exit(1);
 });
